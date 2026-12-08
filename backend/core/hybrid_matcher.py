@@ -106,20 +106,22 @@ class HybridMatcher:
         self, change: CodeSymbolChange, top_k: Optional[int] = None
     ) -> List[Tuple[DocSentence, float]]:
         """Retrieve top-K candidate (DocSentence, RRF-score) pairs for a change."""
+        if not self.doc_sentences:
+            return []
+
         top_k = top_k or self.top_k
         query = self.synthesize_query(change)
         query_tokens = self._tokenize(query)
 
-        scores: Dict[str, List[float]] = {}
+        bm25_by_idx: Dict[int, float] = {}
+        vector_by_idx: Dict[int, float] = {}
 
-        # --- Stage 1: BM25 lexical retrieval
+        # --- Stage 1: BM25 lexical retrieval (per sentence index)
         if self.bm25 is not None and query_tokens:
             bm25_scores = self.bm25.get_scores(query_tokens)
             for idx, score in enumerate(bm25_scores):
-                doc_path = self.doc_sentences[idx].doc_path
-                if doc_path not in scores:
-                    scores[doc_path] = []
-                scores[doc_path].append(("bm25", float(score))) # type: ignore
+                if float(score) > 0:
+                    bm25_by_idx[idx] = float(score)
 
         # --- Stage 2: Dense vector retrieval (if embeddings available)
         if self.embedding_service and self.embedding_service.is_available():
@@ -127,65 +129,53 @@ class HybridMatcher:
             for idx, s in enumerate(self.doc_sentences):
                 doc_vec = self.embedding_service.embed_text(s.sentence_text)
                 sim = self._cosine_similarity(query_embedding, doc_vec)
-                doc_path = s.doc_path
-                if doc_path not in scores:
-                    scores[doc_path] = []
-                scores[doc_path].append(("vector", sim)) # type: ignore
+                if sim > 0:
+                    vector_by_idx[idx] = sim
 
-        # --- Stage 3: Reciprocal Rank Fusion
-        candidates: List[Tuple[DocSentence, float]] = []
-        rank_bm25: Dict[str, int] = {}
-        rank_vector: Dict[str, int] = {}
+        # --- Stage 3: Reciprocal Rank Fusion per sentence index
+        sorted_bm25 = sorted(bm25_by_idx.items(), key=lambda x: -x[1])
+        sorted_vector = sorted(vector_by_idx.items(), key=lambda x: -x[1])
 
-        for doc_path, item_list in scores.items():
-            for source, score in item_list: # type: ignore
-                rank_key = f"{doc_path}::{source}"
-                if score > 0:
-                    if source == "bm25":
-                        rank_bm25[rank_key] = len(rank_bm25) + 1
-                    elif source == "vector":
-                        rank_vector[rank_key] = len(rank_vector) + 1
+        rank_bm25: Dict[int, int] = {
+            idx: rank for rank, (idx, _) in enumerate(sorted_bm25, start=1)
+        }
+        rank_vector: Dict[int, int] = {
+            idx: rank for rank, (idx, _) in enumerate(sorted_vector, start=1)
+        }
 
-        # Sort each source by score descending
-        sorted_bm25 = sorted(
-            [(k, v) for k, v in scores.items() if any(s == "bm25" for _, s in v)], # type: ignore
-            key=lambda x: max(v2 for _, v2 in x[1] if _ == "bm25"), # type: ignore
-            reverse=True,
-        )
-        sorted_vector = sorted(
-            [(k, v) for k, v in scores.items() if any(s == "vector" for _, s in v)], # type: ignore
-            key=lambda x: max(v2 for _, v2 in x[1] if _ == "vector"), # type: ignore
-            reverse=True,
-        )
+        candidate_indices = set(rank_bm25) | set(rank_vector)
+        # If neither BM25 nor vector returned positive matches, still evaluate
+        # all sentences for exact symbol / section matches.
+        if not candidate_indices:
+            candidate_indices = set(range(len(self.doc_sentences)))
 
-        for rank, (doc_path, _) in enumerate(sorted_bm25, start=1):
-            key = f"{doc_path}::bm25"
-            if key not in rank_bm25:
-                rank_bm25[key] = rank
-        for rank, (doc_path, _) in enumerate(sorted_vector, start=1):
-            key = f"{doc_path}::vector"
-            if key not in rank_vector:
-                rank_vector[key] = rank
-
-        fusion_scores: Dict[str, float] = {}
-        for doc_path in set(rank_bm25) | set(rank_vector):
-            r1 = rank_bm25.get(doc_path, float("inf"))
-            r2 = rank_vector.get(doc_path, float("inf"))
-            rrf = 1 / (RRF_CONSTANT + r1) + 1 / (RRF_CONSTANT + r2)
-            fusion_scores[doc_path] = rrf
+        fusion_scores: Dict[int, float] = {}
+        for idx in candidate_indices:
+            r1 = rank_bm25.get(idx, float("inf"))
+            r2 = rank_vector.get(idx, float("inf"))
+            rrf = (
+                (1 / (RRF_CONSTANT + r1) if r1 != float("inf") else 0.0)
+                + (1 / (RRF_CONSTANT + r2) if r2 != float("inf") else 0.0)
+            )
+            fusion_scores[idx] = rrf
 
         # --- Exact symbol name boost
         symbol_name = change.symbol_name.replace("-", "_").replace(".", "_").lower()
         boosted: List[Tuple[DocSentence, float]] = []
-        for doc_path, rrf in sorted(fusion_scores.items(), key=lambda x: -x[1]):
-            s = self.doc_sentences[self.doc_indexes.get(doc_path, 0)]
+        for idx, rrf in fusion_scores.items():
+            s = self.doc_sentences[idx]
             raw = self._normalize_sentence(s.sentence_text)
-            if symbol_name in raw or change.symbol_name in s.sentence_text:
+            hierarchy = self._normalize_sentence(" ".join(s.section_hierarchy))
+            if (
+                symbol_name in raw
+                or change.symbol_name in s.sentence_text
+                or (symbol_name and symbol_name in hierarchy)
+            ):
                 rrf += self.exact_symbol_boost
-            boosted.append((s, rrf))
-            if len(boosted) >= top_k:
-                break
+            if rrf > 0:
+                boosted.append((s, rrf))
 
+        boosted.sort(key=lambda x: -x[1])
         return boosted[:top_k]
 
     @staticmethod

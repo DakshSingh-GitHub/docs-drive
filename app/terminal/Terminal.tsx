@@ -206,15 +206,32 @@ export default function Terminal({ embed }: { embed: boolean }) {
                         break;
                     }
                     case 'analyze-pr': {
-                        if (args.length < 2) {
+                        if (args.length < 1) {
                             push(
-                                'usage: analyze-pr <github_repo_url> <pr_number>',
+                                'usage: analyze-pr <github_repo_url|owner/repo> <pr_number>',
                                 'tl-amber'
                             );
                             break;
                         }
-                        const repoUrl = args[0];
-                        const prNumber = parseInt(args[1], 10);
+                        let repoUrl = args[0].trim();
+                        let prArg = args[1];
+                        const prUrlMatch = repoUrl.match(
+                            /^(https?:\/\/github\.com\/[^/]+\/[^/]+)\/pull\/(\d+)/i
+                        );
+                        if (prUrlMatch) {
+                            repoUrl = prUrlMatch[1];
+                            if (!prArg) prArg = prUrlMatch[2];
+                        } else if (!/^https?:\/\//i.test(repoUrl) && /^[^/]+\/[^/]+$/.test(repoUrl)) {
+                            repoUrl = `https://github.com/${repoUrl}`;
+                        }
+                        if (!prArg) {
+                            push(
+                                'usage: analyze-pr <github_repo_url|owner/repo> <pr_number>',
+                                'tl-amber'
+                            );
+                            break;
+                        }
+                        const prNumber = parseInt(prArg, 10);
                         if (!Number.isFinite(prNumber)) {
                             push('pr number must be an integer', 'tl-amber');
                             break;
@@ -229,7 +246,7 @@ export default function Terminal({ embed }: { embed: boolean }) {
                                 'tl-dim'
                             );
                             const done = await pollRun(run_id);
-                            if (done.report) renderReport(done.report, push);
+                            if (done.report) renderReport(done.report, push, run_id);
                         } catch (e) {
                             push(`analysis failed: ${(e as Error).message}`, 'tl-red');
                         }
@@ -494,7 +511,8 @@ async function pollRun(runId: string): Promise<api.RunStatus> {
 
 function renderReport(
     report: api.DriftReport,
-    push: (text: string, cls?: LineClass) => void
+    push: (text: string, cls?: LineClass) => void,
+    runId?: string
 ) {
     push(
         `report ${report.repo_name}${
@@ -518,7 +536,7 @@ function renderReport(
             'tl-dim'
         );
         push(`  ${f.explanation}`, '');
-        push(`  run: finding ${f.id}`, 'tl-blue');
+        push(`  run: finding ${runId ?? '<run_id>'} ${f.id}`, 'tl-blue');
     }
 }
 
