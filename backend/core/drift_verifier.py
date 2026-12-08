@@ -108,11 +108,7 @@ Diff Snippet:
 Document: {docpath} (Line {line})
 Section Hierarchy: {hier}
 Sentence: "{sentence}"
-{% if table_headers %}
-Table Row Headers: {table_headers}
-{% endif %}
-
-Evaluate whether this documentation sentence is now incorrect or misleading
+{table_headers}Evaluate whether this documentation sentence is now incorrect or misleading
 because of the code change.
 Output JSON format:
 {{

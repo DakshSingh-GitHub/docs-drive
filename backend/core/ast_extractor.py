@@ -343,6 +343,20 @@ class PythonExtractor(LanguageExtractor):
                     description=f"Function removed: {name}",
                 )
             )
+        for name in added_only - renamed_pairs:
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=new_defs[name],
+                    line_end=new_defs[name],
+                    symbol_name=name,
+                    symbol_type=SymbolType.FUNCTION,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=self._extract_full_signature(hunk.added_lines, new_defs[name]) or name,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Function added: {name}",
+                )
+            )
         return changes
 
     def _extract_class_changes(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
@@ -369,6 +383,20 @@ class PythonExtractor(LanguageExtractor):
                     old_value=f"class {name}",
                     diff_hunk=hunk.diff_hunk,
                     description=f"Class removed: {name}",
+                )
+            )
+        for name in set(new_classes) - set(old_classes):
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=new_classes[name],
+                    line_end=new_classes[name],
+                    symbol_name=name,
+                    symbol_type=SymbolType.CLASS,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=f"class {name}",
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Class added: {name}",
                 )
             )
         return changes
@@ -424,6 +452,21 @@ class TypeScriptExtractor(LanguageExtractor):
 
     extensions = {".ts", ".tsx", ".js", ".jsx"}
 
+    _FUNC_PATTERNS = [
+        re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)"),
+        re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=\s*(?:async\s+)?(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::\s*[^=]+)?=>"),
+        re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>"),
+        re.compile(r"^(?:public|private|protected|static|async|override|\s)*([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*(?::\s*[^{]+)?\{"),
+    ]
+    _SKIP_METHOD_NAMES = {"if", "for", "while", "switch", "catch", "else", "return", "new"}
+    _TYPE_PATTERN = re.compile(
+        r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)"
+    )
+    _ROUTE_PATTERN = re.compile(
+        r"(?:app|router|server)\.(get|post|put|patch|delete|use)\s*\(\s*['\"`]([^'\"`]+)['\"`]"
+    )
+    _HTTP_EXPORT_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
     def extract_changes(self, diff_file: DiffFile) -> List[CodeSymbolChange]:
         changes: List[CodeSymbolChange] = []
         for hunk in diff_file.hunks:
@@ -433,21 +476,208 @@ class TypeScriptExtractor(LanguageExtractor):
     def extract_from_hunk(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
         changes: List[CodeSymbolChange] = []
         changes.extend(self._extract_function_changes(hunk))
+        changes.extend(self._extract_type_changes(hunk))
+        changes.extend(self._extract_route_changes(hunk))
         changes.extend(self._extract_default_changes(hunk))
         changes.extend(self._extract_renamed_changes(hunk))
         return changes
 
+    def _match_func(self, line: str) -> Optional[tuple]:
+        stripped = line.strip()
+        for pat in self._FUNC_PATTERNS:
+            m = pat.match(stripped)
+            if m:
+                name = m.group(1)
+                if name in self._SKIP_METHOD_NAMES:
+                    return None
+                params = m.group(2) if m.lastindex and m.lastindex >= 2 else ""
+                return name, params.strip(), stripped
+        return None
+
     def _extract_function_changes(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
         changes: List[CodeSymbolChange] = []
+        old_funcs: Dict[str, tuple] = {}
+        new_funcs: Dict[str, tuple] = {}
+
         for ln in hunk.removed_lines:
-            for pat in [
-                re.compile(r"(?:def|function)\s+(\w+)\s*\(([^)]*)\)"),
-                re.compile(r"export (?:default )?(?:async )?function\s+(\w+)\s*\(([^)]*)\)"),
-                re.compile(r"(\w+)\s*[:=]\s*(?:async )?\(?[^)]*\)\s*=>"),
-            ]:
-                m = pat.match(ln.content.strip())
-                if m:
-                    pass
+            matched = self._match_func(ln.content)
+            if matched:
+                name, params, sig = matched
+                old_funcs[name] = (ln.source_line_number or ln.line_number or hunk.source_start or 0, params, sig)
+
+        for ln in hunk.added_lines:
+            matched = self._match_func(ln.content)
+            if matched:
+                name, params, sig = matched
+                new_funcs[name] = (ln.line_number or hunk.target_start or 0, params, sig)
+
+        for name in set(old_funcs) & set(new_funcs):
+            line_no, new_params, new_sig = new_funcs[name]
+            _, old_params, old_sig = old_funcs[name]
+            if old_params != new_params:
+                stype = SymbolType.ENDPOINT if name in self._HTTP_EXPORT_METHODS else SymbolType.FUNCTION
+                changes.append(
+                    CodeSymbolChange(
+                        file_path=hunk.target_file,
+                        line_start=line_no,
+                        line_end=line_no,
+                        symbol_name=name,
+                        symbol_type=stype,
+                        change_type=ChangeType.PARAM_MODIFIED,
+                        old_value=old_sig,
+                        new_value=new_sig,
+                        diff_hunk=hunk.diff_hunk,
+                        description=f"Function signature modified: {name}({old_params}) -> {name}({new_params})",
+                    )
+                )
+
+        removed_only = set(old_funcs) - set(new_funcs)
+        added_only = set(new_funcs) - set(old_funcs)
+        renamed_pairs: set = set()
+        for old_name in removed_only:
+            for new_name in added_only:
+                if self._similar_name(old_name, new_name):
+                    line_no, _, _ = new_funcs[new_name]
+                    changes.append(
+                        CodeSymbolChange(
+                            file_path=hunk.target_file,
+                            line_start=line_no,
+                            line_end=line_no,
+                            symbol_name=new_name,
+                            symbol_type=SymbolType.FUNCTION,
+                            change_type=ChangeType.RENAMED,
+                            old_value=old_name,
+                            new_value=new_name,
+                            diff_hunk=hunk.diff_hunk,
+                            description=f"Function renamed: '{old_name}' -> '{new_name}'",
+                        )
+                    )
+                    renamed_pairs.add(old_name)
+                    renamed_pairs.add(new_name)
+                    break
+
+        for name in removed_only - renamed_pairs:
+            line_no, _, old_sig = old_funcs[name]
+            stype = SymbolType.ENDPOINT if name in self._HTTP_EXPORT_METHODS else SymbolType.FUNCTION
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=line_no,
+                    line_end=line_no,
+                    symbol_name=name,
+                    symbol_type=stype,
+                    change_type=ChangeType.REMOVED,
+                    old_value=old_sig,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Function removed: {name}",
+                )
+            )
+
+        for name in added_only - renamed_pairs:
+            line_no, _, new_sig = new_funcs[name]
+            stype = SymbolType.ENDPOINT if name in self._HTTP_EXPORT_METHODS else SymbolType.FUNCTION
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=line_no,
+                    line_end=line_no,
+                    symbol_name=name,
+                    symbol_type=stype,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=new_sig,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Function/component added: {name}",
+                )
+            )
+
+        return changes
+
+    def _extract_type_changes(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
+        changes: List[CodeSymbolChange] = []
+        old_types: Dict[str, tuple] = {}
+        new_types: Dict[str, tuple] = {}
+
+        for ln in hunk.removed_lines:
+            m = self._TYPE_PATTERN.match(ln.content.strip())
+            if m:
+                old_types[m.group(2)] = (ln.source_line_number or ln.line_number or hunk.source_start or 0, m.group(1))
+        for ln in hunk.added_lines:
+            m = self._TYPE_PATTERN.match(ln.content.strip())
+            if m:
+                new_types[m.group(2)] = (ln.line_number or hunk.target_start or 0, m.group(1))
+
+        for name in set(old_types) - set(new_types):
+            line_no, kind = old_types[name]
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=line_no,
+                    line_end=line_no,
+                    symbol_name=name,
+                    symbol_type=SymbolType.CLASS,
+                    change_type=ChangeType.REMOVED,
+                    old_value=f"{kind} {name}",
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"{kind.capitalize()} removed: {name}",
+                )
+            )
+        for name in set(new_types) - set(old_types):
+            line_no, kind = new_types[name]
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=line_no,
+                    line_end=line_no,
+                    symbol_name=name,
+                    symbol_type=SymbolType.CLASS,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=f"{kind} {name}",
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"{kind.capitalize()} added: {name}",
+                )
+            )
+        return changes
+
+    def _extract_route_changes(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
+        changes: List[CodeSymbolChange] = []
+        old_routes: Dict[str, int] = {}
+        new_routes: Dict[str, int] = {}
+        for ln in hunk.removed_lines:
+            m = self._ROUTE_PATTERN.search(ln.content)
+            if m:
+                old_routes[f"{m.group(1).upper()} {m.group(2)}"] = ln.source_line_number or hunk.source_start or 0
+        for ln in hunk.added_lines:
+            m = self._ROUTE_PATTERN.search(ln.content)
+            if m:
+                new_routes[f"{m.group(1).upper()} {m.group(2)}"] = ln.line_number or hunk.target_start or 0
+        for route in set(old_routes) - set(new_routes):
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=old_routes[route],
+                    line_end=old_routes[route],
+                    symbol_name=route,
+                    symbol_type=SymbolType.ENDPOINT,
+                    change_type=ChangeType.REMOVED,
+                    old_value=route,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Endpoint removed: {route}",
+                )
+            )
+        for route in set(new_routes) - set(old_routes):
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=new_routes[route],
+                    line_end=new_routes[route],
+                    symbol_name=route,
+                    symbol_type=SymbolType.ENDPOINT,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=route,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Endpoint added: {route}",
+                )
+            )
         return changes
 
     def _extract_default_changes(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
@@ -528,16 +758,78 @@ class JavaScriptExtractor(LanguageExtractor):
 
     def extract_from_hunk(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
         extractor = TypeScriptExtractor()
-        hunk.target_file = hunk.target_file.replace(".js", ".ts").replace(".jsx", ".ts")
         return extractor.extract_from_hunk(hunk)
 
     def extract_from_hunks(self, hunks: List[DiffHunk]) -> List[CodeSymbolChange]:
         extractor = TypeScriptExtractor()
         all_changes: List[CodeSymbolChange] = []
         for hunk in hunks:
-            hunk.target_file = hunk.target_file.replace(".js", ".ts").replace(".jsx", ".ts")
             all_changes.extend(extractor.extract_from_hunk(hunk))
         return all_changes
+
+
+class GenericExtractor(LanguageExtractor):
+    """Fallback regex extractor for Go, Rust, Java, C/C++, Ruby, PHP, Shell, SQL, etc."""
+
+    extensions = {
+        ".go", ".rs", ".java", ".cpp", ".c", ".h", ".hpp",
+        ".cs", ".rb", ".php", ".swift", ".kt", ".scala",
+        ".sh", ".bash", ".zsh", ".sql",
+    }
+
+    _DECL_RE = re.compile(
+        r"^(?:pub\s+|public\s+|private\s+|protected\s+|export\s+|static\s+|async\s+)*"
+        r"(?:func|fn|def|sub|function|class|struct|interface|enum|trait|type)\s+"
+        r"(?:\([^)]*\)\s*)?([A-Za-z_][\w]*)"
+    )
+
+    def extract_changes(self, diff_file: DiffFile) -> List[CodeSymbolChange]:
+        changes: List[CodeSymbolChange] = []
+        for hunk in diff_file.hunks:
+            changes.extend(self.extract_from_hunk(hunk))
+        return changes
+
+    def extract_from_hunk(self, hunk: DiffHunk) -> List[CodeSymbolChange]:
+        changes: List[CodeSymbolChange] = []
+        old_syms: Dict[str, int] = {}
+        new_syms: Dict[str, int] = {}
+        for ln in hunk.removed_lines:
+            m = self._DECL_RE.match(ln.content.strip())
+            if m:
+                old_syms[m.group(1)] = ln.source_line_number or hunk.source_start or 0
+        for ln in hunk.added_lines:
+            m = self._DECL_RE.match(ln.content.strip())
+            if m:
+                new_syms[m.group(1)] = ln.line_number or hunk.target_start or 0
+        for name in set(old_syms) - set(new_syms):
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=old_syms[name],
+                    line_end=old_syms[name],
+                    symbol_name=name,
+                    symbol_type=SymbolType.FUNCTION,
+                    change_type=ChangeType.REMOVED,
+                    old_value=name,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Symbol removed: {name}",
+                )
+            )
+        for name in set(new_syms) - set(old_syms):
+            changes.append(
+                CodeSymbolChange(
+                    file_path=hunk.target_file,
+                    line_start=new_syms[name],
+                    line_end=new_syms[name],
+                    symbol_name=name,
+                    symbol_type=SymbolType.FUNCTION,
+                    change_type=ChangeType.PARAM_ADDED,
+                    new_value=name,
+                    diff_hunk=hunk.diff_hunk,
+                    description=f"Symbol added: {name}",
+                )
+            )
+        return changes
 
 
 # ---------------------------------------------------------------------------
@@ -548,6 +840,7 @@ EXTRACTORS: Dict[str, LanguageExtractor] = {
     "python": PythonExtractor(),
     "typescript": TypeScriptExtractor(),
     "javascript": JavaScriptExtractor(),
+    "generic": GenericExtractor(),
 }
 
 
@@ -578,7 +871,7 @@ class ASTSymbolExtractor:
             if key in seen or key == "unknown":
                 continue
             seen.add(key)
-            extractor = self.extractors.get(key)
+            extractor = self.extractors.get(key) or self.extractors.get("generic")
             if extractor is None:
                 continue
             try:
@@ -587,6 +880,29 @@ class ASTSymbolExtractor:
                 logger.warning(
                     "Extractor %s failed for %s: %s", key, diff_file.target_file, exc
                 )
+
+        # Fallback: if a code file had non-trivial added/removed lines but no
+        # specific symbol pattern matched (e.g. JSX/UI markup, SQL, config),
+        # emit a hunk-level behavior change so it is still counted and analyzed.
+        if not all_changes and diff_file.hunks:
+            for hunk in diff_file.hunks:
+                if hunk.added_lines or hunk.removed_lines:
+                    line_start = hunk.target_start or 1
+                    line_end = max(line_start, line_start + max(hunk.target_count - 1, 0))
+                    stem = Path(diff_file.target_file).stem
+                    all_changes.append(
+                        CodeSymbolChange(
+                            file_path=diff_file.target_file,
+                            line_start=line_start,
+                            line_end=line_end,
+                            symbol_name=stem,
+                            symbol_type=SymbolType.FUNCTION,
+                            change_type=ChangeType.BEHAVIOR_CHANGED,
+                            diff_hunk=hunk.diff_hunk,
+                            description=f"Code modified in {diff_file.target_file}",
+                        )
+                    )
+                    break
         return all_changes
 
     def extract_from_diff(self, diff_files: List[DiffFile]) -> List[CodeSymbolChange]:
