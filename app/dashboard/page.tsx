@@ -38,68 +38,6 @@ export default function DashboardPage() {
   const [error, setError] = useState<string | null>(null);
   const [pollTimer, setPollTimer] = useState<ReturnType<typeof setInterval> | null>(null);
 
-  // ---- Start view handlers ----
-  const handleAnalyzePr = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      setError(null);
-      setLoading(true);
-      try {
-        const form = new FormData(e.currentTarget);
-        const repoUrl = form.get('repoUrl') as string;
-        const prNumber = Number(form.get('prNumber'));
-        const { run_id } = await analyzePr(repoUrl, prNumber);
-        setLoading(false);
-        setView('runDetail');
-        setCurrentRun({
-          run_id,
-          status: 'queued',
-          progress: 0,
-          repo_name: repoUrl,
-          pr_number: prNumber,
-          created_at: new Date().toISOString(),
-          total_findings: 0,
-        } as RunRow);
-        pollRun(run_id);
-      } catch (err: any) {
-        setError(err.message || 'Analysis failed');
-        setLoading(false);
-      }
-    },
-    [pollRun]
-  );
-
-  const handleAnalyzeDiff = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      setError(null);
-      setLoading(true);
-      try {
-        const form = new FormData(e.currentTarget);
-        const diffText = form.get('diffText') as string;
-        const docsRaw = form.get('docsJson') as string;
-        const docs = docsRaw ? JSON.parse(docsRaw) : [];
-        const res = await analyzeDiff(diffText, docs);
-        setLoading(false);
-        setView('runDetail');
-        setCurrentRun({
-          run_id: res.run_id,
-          status: res.status,
-          progress: 100,
-          repo_name: 'playground',
-          pr_number: null,
-          created_at: new Date().toISOString(),
-          total_findings: res.findings_count,
-        } as RunRow);
-        if (res.report) setReport(res.report);
-      } catch (err: any) {
-        setError(err.message || 'Diff analysis failed');
-        setLoading(false);
-      }
-    },
-    []
-  );
-
   // ---- Polling ----
   const pollRun = useCallback(
     async (runId: string) => {
@@ -134,6 +72,68 @@ export default function DashboardPage() {
         }
       }, 1500);
       setPollTimer(timer);
+    },
+    []
+  );
+
+  // ---- Start view handlers ----
+  const handleAnalyzePr = useCallback(
+    async (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      setError(null);
+      setLoading(true);
+      try {
+        const form = new FormData(e.currentTarget);
+        const repoUrl = form.get('repoUrl') as string;
+        const prNumber = Number(form.get('prNumber'));
+        const { run_id } = await analyzePr(repoUrl, prNumber);
+        setLoading(false);
+        setView('runDetail');
+        setCurrentRun({
+          run_id,
+          status: 'queued',
+          progress: 0,
+          repo_name: repoUrl,
+          pr_number: prNumber,
+          created_at: new Date().toISOString(),
+          total_findings: 0,
+        } as RunRow);
+        pollRun(run_id);
+      } catch (err: any) {
+        setError(err.message || 'Analysis failed');
+        setLoading(false);
+      }
+    },
+    [pollRun]
+  );
+
+  const handleAnalyzeDiff = useCallback(
+    async (e: React.FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      setError(null);
+      setLoading(true);
+      try {
+        const form = new FormData(e.currentTarget);
+        const diffText = form.get('diffText') as string;
+        const docsRaw = form.get('docsJson') as string;
+        const docs = docsRaw ? JSON.parse(docsRaw) : [];
+        const res = await analyzeDiff(diffText, docs);
+        setLoading(false);
+        setView('runDetail');
+        setCurrentRun({
+          run_id: res.run_id,
+          status: res.status,
+          progress: 100,
+          repo_name: 'playground',
+          pr_number: null,
+          created_at: new Date().toISOString(),
+          total_findings: res.findings_count,
+        } as RunRow);
+        if (res.report) setReport(res.report);
+      } catch (err: any) {
+        setError(err.message || 'Diff analysis failed');
+        setLoading(false);
+      }
     },
     []
   );
@@ -316,7 +316,7 @@ export default function DashboardPage() {
                   <label className="block text-xs font-semibold text-slate-600 mb-1">Git Diff</label>
                   <textarea
                     name="diffText"
-                    rows="6"
+                    rows={6}
                     className="w-full border border-slate-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
                     placeholder="diff --git a/cli.py b/cli.py..."
                     required
@@ -326,7 +326,7 @@ export default function DashboardPage() {
                   <label className="block text-xs font-semibold text-slate-600 mb-1">Docs (JSON)</label>
                   <textarea
                     name="docsJson"
-                    rows="4"
+                    rows={4}
                     className="w-full border border-slate-300 rounded px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
                     placeholder='{"README.md": "..." }'
                   />
@@ -371,7 +371,7 @@ export default function DashboardPage() {
                 <tbody>
                   {runs.length === 0 ? (
                     <tr>
-                      <td colSpan="8" className="px-4 py-8 text-center text-slate-500">
+                      <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                         No runs yet. Start an analysis from the home view.
                       </td>
                     </tr>
@@ -477,7 +477,7 @@ export default function DashboardPage() {
                     <tbody>
                       {report.findings.length === 0 ? (
                         <tr>
-                          <td colSpan="7" className="px-4 py-8 text-center text-slate-500">
+                          <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
                             ✓ No documentation drift detected
                           </td>
                         </tr>
@@ -490,7 +490,7 @@ export default function DashboardPage() {
                               </span>
                             </td>
                             <td className="px-4 py-3">
-                              <span className={severityColor(f.severity)} className="font-semibold">{f.severity}</span>
+                              <span className={`${severityColor(f.severity)} font-semibold`}>{f.severity}</span>
                             </td>
                             <td className="px-4 py-3 text-slate-700">
                               {(f.confidence * 100).toFixed(0)}%
@@ -550,7 +550,7 @@ export default function DashboardPage() {
                   </div>
                   <div className="flex justify-between border-b pb-2">
                     <span className="text-slate-500">Severity</span>
-                    <span className={severityColor(currentFinding.finding.severity)} className="font-semibold">
+                    <span className={`${severityColor(currentFinding.finding.severity)} font-semibold`}>
                       {currentFinding.finding.severity}
                     </span>
                   </div>
